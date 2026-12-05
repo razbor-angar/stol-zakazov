@@ -1,5 +1,5 @@
 """
-Стол заказов — Скрипт ежедневной сверки v4.
+Стол заказов — Скрипт ежедневной сверки v4.1.
 
 Запускается через GitHub Actions (cron) раз в день в 09:00 МСК.
 
@@ -12,6 +12,13 @@
 6. По заявкам в статусе «Связались — ждём ответа» формирует напоминания
    по расписанию: 2-й день, потом каждые 7 дней (9, 16, 23, 30...)
 7. Отправляет сводку в Telegram
+
+Изменения v4.1:
+- Всё, что ввёл клиент или пришло из фида, экранируется перед отправкой в Telegram
+  (символы < > & в заявке раньше ломали всю сводку с ошибкой 400)
+- В лог пишется полное пояснение ошибки Telegram, а не только код
+- Если разметка всё же не разобралась — сводка уходит обычным текстом
+- Если сводка не ушла — запуск завершается с ошибкой (красный в Actions + письмо)
 
 Изменения v4:
 - Добавлен 7-й статус «Связались — ждём ответа» — по нему сверка не идёт
@@ -26,12 +33,21 @@
 """
 
 import os
+import re
+import sys
+import html
 import csv
 import io
 import json
 import urllib.request
+import urllib.error
 import urllib.parse
 from datetime import datetime, date, timedelta
+
+
+def h(value):
+    """Экранирует < > & для Telegram HTML. Всё, что ввёл клиент или пришло из фида, — только через h()."""
+    return html.escape(str(value), quote=False)
 
 # ─── Настройки из переменных окружения (GitHub Secrets) ───
 
@@ -326,24 +342,64 @@ def merge_matched_ids(existing_str, new_ids):
 # Telegram
 # ═══════════════════════════════════════════
 
+TELEGRAM_FAILED = False  # если хоть одно сообщение не ушло — в конце скрипт завершится с ошибкой
+
+
+def _tg_post(payload):
+    """Отправляет запрос в Telegram. Возвращает (ok, описание ошибки)."""
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        urllib.request.urlopen(req)
+        return True, ""
+    except urllib.error.HTTPError as e:
+        # Telegram кладёт причину в тело ответа — раньше она терялась
+        try:
+            body = e.read().decode("utf-8", "replace")
+        except Exception:
+            body = ""
+        return False, f"HTTP {e.code}: {body}"
+    except Exception as e:
+        return False, str(e)
+
+
 def send_telegram(text, silent=False):
     """silent=True — сообщение придёт без звука и вибрации (тихий день)."""
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = json.dumps({
+    global TELEGRAM_FAILED
+    payload = {
         "chat_id": TELEGRAM_CHAT_ID,
         "text": text,
         "parse_mode": "HTML",
         "disable_web_page_preview": True,
         "disable_notification": silent,
-    }).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
-    try:
-        urllib.request.urlopen(req)
-    except Exception as e:
-        print(f"Telegram error: {e}")
+    }
+    ok, err = _tg_post(payload)
+    if ok:
+        return
+
+    print(f"Telegram error: {err}")
+
+    # Страховка: если Telegram не смог разобрать разметку —
+    # отправляем то же сообщение обычным текстом, без жирного и ссылок
+    if "can't parse entities" in err:
+        plain = html.unescape(re.sub(r"<[^>]+>", "", text))
+        payload.pop("parse_mode")
+        payload["text"] = plain
+        ok, err = _tg_post(payload)
+        if ok:
+            print("Telegram: отправлено обычным текстом (без разметки)")
+            return
+        print(f"Telegram error (plain text): {err}")
+
+    TELEGRAM_FAILED = True
 
 
-def split_and_send_telegram(text, max_len=4000, silent=False):
+def split_and_send_telegram(text, max_len=3500, silent=False):
+    # 3500 вместо 4000: Telegram считает длину в UTF-16, эмодзи занимают 2 единицы
     if len(text) <= max_len:
         send_telegram(text, silent=silent)
         return
@@ -495,19 +551,19 @@ def main():
 
         p_range = price_range(matches)
 
-        part_block_lines = [f"<b>{order_id}</b> · {part_display}"]
+        part_block_lines = [f"<b>{h(order_id)}</b> · {h(part_display)}"]
         if p_range:
             part_block_lines.append(f"Диапазон цен: <b>{p_range}</b>")
         for m in matches:
             line = "• "
             if m["short_desc"]:
-                line += f"{m['name']} ({m['short_desc']})"
+                line += f"{h(m['name'])} ({h(m['short_desc'])})"
             else:
-                line += m["name"]
+                line += h(m["name"])
             if m["price"]:
-                line += f" — {m['price']} ₽"
+                line += f" — {h(m['price'])} ₽"
             part_block_lines.append(line)
-            part_block_lines.append(f"  {m['url']}")
+            part_block_lines.append(f"  {h(m['url'])}")
 
         clients[client_key].append("\n".join(part_block_lines))
 
@@ -535,13 +591,13 @@ def main():
             lines.append("")
             lines.append("─ ─ ─")
             lines.append("")
-            lines.append(f"<b>{client_name}</b>")
+            lines.append(f"<b>{h(client_name)}</b>")
 
             contact_parts = []
             if contact_nick:
-                contact_parts.append(f"{contact_type}: {contact_nick}")
+                contact_parts.append(f"{h(contact_type)}: {h(contact_nick)}")
             if contact_phone:
-                contact_parts.append(f"Тел: {contact_phone}")
+                contact_parts.append(f"Тел: {h(contact_phone)}")
             if contact_parts:
                 lines.append(" | ".join(contact_parts))
 
@@ -552,7 +608,7 @@ def main():
                 car += f", {generation} поколение"
             if restyling:
                 car += f", {restyling}"
-            lines.append(car)
+            lines.append(h(car))
             lines.append("")
 
             for part_block in parts:
@@ -600,8 +656,8 @@ def main():
                 day_word = "дней"
             age_label = f"уже {days} {day_word}"
             lines.append(
-                f"• <b>{s['id']}</b> · {s['client_name']} · {s['category']} → {s['part_name']} "
-                f"(<b>{age_label}</b>, с {s['awaiting_since']})"
+                f"• <b>{h(s['id'])}</b> · {h(s['client_name'])} · {h(s['category'])} → {h(s['part_name'])} "
+                f"(<b>{age_label}</b>, с {h(s['awaiting_since'])})"
             )
         lines.append("")
 
@@ -614,7 +670,7 @@ def main():
         lines.append(f"Ждём ответа клиента: {total_awaiting}")
 
     if SHEETS_URL:
-        lines.append(f"\n<a href=\"{SHEETS_URL}\">Перейти в стол заказов</a>")
+        lines.append(f"\n<a href=\"{html.escape(SHEETS_URL, quote=True)}\">Перейти в стол заказов</a>")
 
     # ─── Теги продавцов: только если есть работа на сегодня ───
     # needs_action складывается из двух источников:
@@ -628,13 +684,19 @@ def main():
 
     if SELLER_TAGS and not silent_day:
         tags = " ".join(t.strip() for t in SELLER_TAGS.split(",") if t.strip())
-        lines.append(f"\n{tags}")
+        lines.append(f"\n{h(tags)}")
 
     lines.append(f"\n{closing}")
 
     full_message = "\n".join(lines)
     split_and_send_telegram(full_message, silent=silent_day)
     print(f"Done! needs_action={needs_action}, silent={silent_day}")
+
+    # Таблица уже обновлена, но если сводка не ушла — запуск помечается красным,
+    # и GitHub пришлёт письмо о неудачном запуске. Раньше такие сбои были незаметны.
+    if TELEGRAM_FAILED:
+        print("ВНИМАНИЕ: сводка в Telegram не отправлена (см. ошибки выше)")
+        sys.exit(1)
 
 
 if __name__ == "__main__":
