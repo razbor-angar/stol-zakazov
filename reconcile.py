@@ -180,8 +180,20 @@ def batch_update_cells(service, updates):
 def download_feed():
     """Скачивает CSV-фид (drom-формат), возвращает список товаров в наличии."""
     print(f"Downloading feed from {FEED_URL}...")
-    resp = urllib.request.urlopen(FEED_URL)
-    raw = resp.read().decode("cp1251")
+    # Сервер фида иногда не отвечает с первого раза — пробуем до 4 раз с паузой
+    import time
+    attempts = 4
+    for attempt in range(1, attempts + 1):
+        try:
+            req = urllib.request.Request(FEED_URL, headers={"User-Agent": "Mozilla/5.0 (stol-zakazov)"})
+            resp = urllib.request.urlopen(req, timeout=60)
+            raw = resp.read().decode("cp1251")
+            break
+        except Exception as e:
+            print(f"Feed download attempt {attempt}/{attempts} failed: {e}")
+            if attempt == attempts:
+                raise
+            time.sleep(30 * attempt)  # 30, 60, 90 сек
     reader = csv.DictReader(io.StringIO(raw), delimiter=";", quotechar='"')
 
     items = []
